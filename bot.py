@@ -1,6 +1,7 @@
 """
 بوت تيليجرام للأنثروبولوجيا - Groq (Llama) + Unsplash/Wikimedia.
 """
+import asyncio
 import json
 import logging
 import os
@@ -11,6 +12,7 @@ import httpx
 from dotenv import load_dotenv
 from telegram import Update, Chat
 from telegram.constants import ChatType
+from telegram.error import Conflict, NetworkError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -86,11 +88,24 @@ def is_allowed_chat(chat_id: int) -> bool:
 
 
 def resolve_channel_id():
+    """
+    يحوّل CHANNEL_ID إلى الصيغة الصحيحة لـ Telegram Bot API.
+    - @username  → يُرجع كما هو
+    - رقم موجب  → يضيف بادئة -100 (مثال: 3482687809 → -1003482687809)
+    - رقم سالب  → يُرجع كما هو
+    """
     if not CHANNEL_ID:
         return None
     s = CHANNEL_ID.strip()
+    # username
+    if s.startswith("@"):
+        return s
     if s.lstrip("-").isdigit():
-        return int(s)
+        n = int(s)
+        if n > 0:
+            # أضف بادئة -100 للقنوات والمجموعات العامة
+            return int(f"-100{n}")
+        return n
     return s
 
 
@@ -98,7 +113,7 @@ def resolve_channel_id():
 async def groq_chat(system: str, user: str, *, temperature: float = 0.4,
                     max_tokens: int = 1024, json_mode: bool = False) -> Optional[str]:
     if not GROQ_API_KEY:
-        logger.error("GROQ_API_KEY فارغ - لا يمكن الاتصال بـ Groq")
+        logger.error("GROQ_API_KEY فارغ")
         return None
     headers = {
         "Authorization": f"Bearer {GROQ_API_KEY}",
@@ -121,10 +136,8 @@ async def groq_chat(system: str, user: str, *, temperature: float = 0.4,
             if resp.status_code != 200:
                 logger.error("Groq HTTP %d: %s", resp.status_code, resp.text[:300])
                 return None
-            data = resp.json()
-            choices = data.get("choices", [])
+            choices = resp.json().get("choices", [])
             if not choices:
-                logger.error("Groq: استجابة فارغة choices=%s", data)
                 return None
             return choices[0].get("message", {}).get("content", "").strip()
     except Exception as e:
@@ -134,9 +147,7 @@ async def groq_chat(system: str, user: str, *, temperature: float = 0.4,
 
 async def ask_groq(question: str) -> str:
     out = await groq_chat(SYSTEM_PROMPT, question, temperature=0.4, max_tokens=1024)
-    if not out:
-        return "عذراً، تعذر الاتصال بخدمة الذكاء الاصطناعي حالياً. حاول لاحقاً."
-    return out
+    return out or "عذراً، تعذر الاتصال بالذكاء الاصطناعي حالياً. حاول لاحقاً."
 
 
 # ---------- Unsplash / Wikimedia ----------
@@ -151,8 +162,7 @@ async def fetch_unsplash_image(query: str) -> Optional[str]:
                 params={"query": query, "per_page": 5, "orientation": "landscape"},
             )
             r.raise_for_status()
-            results = r.json().get("results", [])
-            for photo in results:
+            for photo in r.json().get("results", []):
                 url = photo.get("urls", {}).get("regular")
                 if url:
                     return url
@@ -173,8 +183,7 @@ async def fetch_wikimedia_image(query: str) -> Optional[str]:
                 },
             )
             r.raise_for_status()
-            pages = r.json().get("query", {}).get("pages", {})
-            for page in pages.values():
+            for page in r.json().get("query", {}).get("pages", {}).values():
                 ii = page.get("imageinfo", [])
                 if not ii:
                     continue
@@ -229,9 +238,7 @@ async def generate_post_content() -> Optional[dict]:
         temperature=0.85, max_tokens=700, json_mode=True,
     )
     if not raw:
-        logger.error("Groq لم يعد نصاً للمنشور")
         return None
-    logger.info("Groq raw response: %s", raw[:200])
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -240,40 +247,35 @@ async def generate_post_content() -> Optional[dict]:
             try:
                 data = json.loads(raw[start:end + 1])
             except json.JSONDecodeError:
-                logger.error("تعذر تحليل JSON من Groq: %s", raw[:300])
+                logger.error("تعذر تحليل JSON: %s", raw[:200])
                 return None
         else:
-            logger.error("لا يوجد JSON في رد Groq: %s", raw[:300])
             return None
     if not data.get("title") or not data.get("body"):
-        logger.error("JSON ناقص من Groq: %s", data)
+        logger.error("JSON ناقص: %s", data)
         return None
     return data
 
 
 async def generate_comment(post_text: str) -> Optional[str]:
-    user_prompt = (
-        "إليك نص منشور قناة أنثروبولوجيا:\n\n"
-        f'"""\n{post_text}\n"""\n\n'
-        "اكتب تعليقاً تعليمياً قصيراً يثريه (جملة أو جملتين)."
-    )
     return await groq_chat(
-        COMMENT_SYSTEM_PROMPT, user_prompt,
+        COMMENT_SYSTEM_PROMPT,
+        f"اكتب تعليقاً تعليمياً قصيراً على هذا المنشور:\n\n{post_text}",
         temperature=0.7, max_tokens=200,
     )
 
 
 # ---------- النشر ----------
-async def post_to_channel(bot, force: bool = False) -> dict:
+async def post_to_channel(bot) -> dict:
     channel = resolve_channel_id()
     if channel is None:
-        msg = "CHANNEL_ID غير مضبوط في متغيرات البيئة (Railway Variables)."
+        msg = "CHANNEL_ID غير مضبوط في Railway Variables."
         logger.error(msg)
         return {"ok": False, "error": msg}
 
     content = await generate_post_content()
     if not content:
-        msg = "تعذر توليد المحتوى من Groq — تحقق من GROQ_API_KEY في Railway."
+        msg = "تعذر توليد المحتوى من Groq."
         return {"ok": False, "error": msg}
 
     title = content["title"].strip()
@@ -294,10 +296,10 @@ async def post_to_channel(bot, force: bool = False) -> dict:
             await bot.send_photo(chat_id=channel, photo=image_bytes, caption=caption)
         else:
             await bot.send_message(chat_id=channel, text=caption)
-        logger.info("نُشر: %s | صورة: %s", title, image_source)
+        logger.info("نُشر: %s | قناة: %s | صورة: %s", title, channel, image_source)
         return {"ok": True, "title": title, "image_source": image_source}
     except Exception as e:
-        logger.exception("فشل الإرسال إلى القناة: %s", e)
+        logger.exception("فشل الإرسال إلى %s: %s", channel, e)
         return {"ok": False, "error": str(e)}
 
 
@@ -316,50 +318,44 @@ async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "الأوامر المتاحة:\n"
-        "/start — رسالة ترحيبية\n"
         "/debug — تشخيص إعدادات البوت\n"
-        "/test_post — توليد منشور تجريبي (بدون نشر في القناة)\n"
-        "/post_now — نشر فوري في القناة\n\n"
-        "البوت يرد تلقائياً على الأسئلة في مجموعة التعليقات."
+        "/test_post — توليد منشور تجريبي (بدون نشر)\n"
+        "/post_now — نشر فوري في القناة"
     )
 
 
 async def cmd_debug(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """يعرض حالة جميع المتغيرات دون كشف قيمها."""
-    def status(val: str) -> str:
+    def s(val: str) -> str:
         return "✅ مضبوط" if val else "❌ فارغ"
 
     channel = resolve_channel_id()
     report = (
         "تشخيص إعدادات البوت:\n\n"
-        f"TELEGRAM_BOT_TOKEN: {status(TELEGRAM_BOT_TOKEN)}\n"
-        f"GROQ_API_KEY: {status(GROQ_API_KEY)}\n"
+        f"TELEGRAM_BOT_TOKEN: {s(TELEGRAM_BOT_TOKEN)}\n"
+        f"GROQ_API_KEY: {s(GROQ_API_KEY)}\n"
         f"GROQ_MODEL: {GROQ_MODEL or '❌ فارغ'}\n"
-        f"CHANNEL_ID: {CHANNEL_ID or '❌ فارغ'} → {channel}\n"
+        f"CHANNEL_ID (خام): {CHANNEL_ID or '❌ فارغ'}\n"
+        f"CHANNEL_ID (بعد التحويل): {channel}\n"
         f"DISCUSSION_GROUP_ID: {DISCUSSION_GROUP_ID or '❌ فارغ'}\n"
-        f"UNSPLASH_ACCESS_KEY: {status(UNSPLASH_ACCESS_KEY)}\n"
+        f"UNSPLASH_ACCESS_KEY: {s(UNSPLASH_ACCESS_KEY)}\n"
         f"POST_INTERVAL_SECONDS: {POST_INTERVAL_SECONDS}\n"
         f"ALLOWED_CHAT_IDS: {ALLOWED_CHAT_IDS or 'الكل مسموح'}\n\n"
+        "جارٍ اختبار Groq..."
     )
-
-    # اختبار Groq مباشرة
-    report += "جارٍ اختبار Groq..."
     await update.message.reply_text(report)
     test = await groq_chat("أنت مساعد.", "قل كلمة واحدة فقط: نجاح", max_tokens=10)
     if test:
-        await update.message.reply_text(f"✅ Groq يعمل - رد: {test}")
+        await update.message.reply_text(f"✅ Groq يعمل — رد: {test}")
     else:
-        await update.message.reply_text(
-            "❌ Groq فشل!\n"
-            "السبب الأرجح: GROQ_API_KEY خاطئ أو فارغ في Railway Variables.\n"
-            "تحقق من: https://console.groq.com/keys"
-        )
+        await update.message.reply_text("❌ Groq فشل! تحقق من GROQ_API_KEY في Railway.")
 
 
 async def cmd_post_now(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text("⏳ جارٍ توليد منشور ونشره في القناة...")
-    result = await post_to_channel(ctx.bot, force=True)
+    channel = resolve_channel_id()
+    await update.message.reply_text(
+        f"⏳ جارٍ النشر في القناة...\n(معرف القناة: {channel})"
+    )
+    result = await post_to_channel(ctx.bot)
     if result.get("ok"):
         await update.message.reply_text(
             f"✅ تم النشر بنجاح!\n"
@@ -374,16 +370,13 @@ async def cmd_test_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("⏳ جارٍ توليد محتوى تجريبي (لن يُنشر في القناة)...")
     content = await generate_post_content()
     if not content:
-        await update.message.reply_text(
-            "❌ تعذر توليد المحتوى.\n"
-            "استخدم /debug لمعرفة السبب."
-        )
+        await update.message.reply_text("❌ تعذر توليد المحتوى. استخدم /debug للتشخيص.")
         return
     title = content["title"].strip()
     body = content["body"].strip()
     image_query = content.get("image_query", "").strip()
     await update.message.reply_text(
-        f"🧪 معاينة المنشور:\n\n📌 {title}\n\n{body}\n\n"
+        f"🧪 معاينة:\n\n📌 {title}\n\n{body}\n\n"
         f"🔍 استعلام الصورة: {image_query or '—'}"
     )
     if image_query:
@@ -392,10 +385,7 @@ async def cmd_test_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
             img_bytes = await download_image_bytes(img_url)
             if img_bytes:
                 source = "Unsplash" if "unsplash" in img_url else "Wikimedia"
-                await update.message.reply_photo(
-                    photo=img_bytes,
-                    caption=f"مصدر الصورة: {source}",
-                )
+                await update.message.reply_photo(photo=img_bytes, caption=f"مصدر الصورة: {source}")
             else:
                 await update.message.reply_text("⚠️ تعذر تحميل الصورة.")
         else:
@@ -419,8 +409,11 @@ async def handle_channel_post_in_discussion(update: Update, ctx: ContextTypes.DE
     if channel is not None:
         if isinstance(channel, int) and sender_chat.id != channel:
             return
-        if isinstance(channel, str) and f"@{sender_chat.username}" != channel and sender_chat.username != channel.lstrip("@"):
-            return
+        if isinstance(channel, str):
+            uname = (sender_chat.username or "").lower()
+            target = channel.lstrip("@").lower()
+            if uname != target:
+                return
     text = msg.text or msg.caption
     if not text:
         return
@@ -471,15 +464,34 @@ async def handle_member_question(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
     await msg.reply_text(reply, disable_web_page_preview=True)
 
 
+# ---------- معالج أخطاء عام ----------
+async def error_handler(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    error = ctx.error
+    if isinstance(error, Conflict):
+        logger.critical(
+            "409 Conflict: هناك نسخة أخرى من البوت تعمل بنفس التوكن. "
+            "أوقف جميع النسخ وأعِد تشغيل Railway فقط."
+        )
+        return
+    if isinstance(error, NetworkError):
+        logger.warning("NetworkError (مؤقت): %s", error)
+        return
+    logger.exception("خطأ غير متوقع: %s", error)
+
+
 # ---------- التشغيل ----------
 def main() -> None:
     if not TELEGRAM_BOT_TOKEN:
         raise RuntimeError("TELEGRAM_BOT_TOKEN غير مضبوط!")
 
-    logger.info("البوت يبدأ | GROQ_API_KEY: %s | CHANNEL_ID: %s | Unsplash: %s",
-                "مضبوط" if GROQ_API_KEY else "فارغ!",
-                CHANNEL_ID or "فارغ!",
-                "مضبوط" if UNSPLASH_ACCESS_KEY else "فارغ")
+    channel = resolve_channel_id()
+    logger.info(
+        "البوت يبدأ | GROQ: %s | CHANNEL_ID خام: %s → %s | Unsplash: %s",
+        "مضبوط" if GROQ_API_KEY else "فارغ!",
+        CHANNEL_ID or "فارغ!",
+        channel,
+        "مضبوط" if UNSPLASH_ACCESS_KEY else "فارغ",
+    )
 
     app: Application = (
         ApplicationBuilder()
@@ -488,6 +500,8 @@ def main() -> None:
         .read_timeout(30)
         .build()
     )
+
+    app.add_error_handler(error_handler)
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
@@ -510,7 +524,6 @@ def main() -> None:
         group=1,
     )
 
-    channel = resolve_channel_id()
     if channel is not None and app.job_queue is not None:
         app.job_queue.run_repeating(
             scheduled_post_job,
@@ -520,7 +533,7 @@ def main() -> None:
         )
         logger.info("النشر التلقائي كل %d ثانية.", POST_INTERVAL_SECONDS)
     elif channel is None:
-        logger.warning("CHANNEL_ID فارغ - لن يُجدول النشر التلقائي.")
+        logger.warning("CHANNEL_ID فارغ - لا نشر تلقائي.")
 
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
@@ -530,4 +543,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-                        
