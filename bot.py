@@ -1,0 +1,181 @@
+"""
+بوت تيليجرام للرد على أسئلة الأعضاء في مجموعة التعليقات
+باستخدام الذكاء الاصطناعي (Groq - Llama) المتخصص في علم الأنثروبولوجيا.
+"""
+
+import os
+import logging
+from typing import Optional
+
+import httpx
+from dotenv import load_dotenv
+from telegram import Update, Chat
+from telegram.ext import (
+    Application,
+    ApplicationBuilder,
+    CommandHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
+)
+
+load_dotenv()
+
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+ALLOWED_CHAT_IDS = {
+    int(x.strip())
+    for x in os.getenv("ALLOWED_CHAT_IDS", "").split(",")
+    if x.strip().strip("-").isdigit()
+}
+CHANNEL_NAME = os.getenv("CHANNEL_NAME", "Athar_Anthro")
+
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+SYSTEM_PROMPT = (
+    "أنت خبير متخصص في علم الأنثروبولوجيا (Anthropology) تشمل فروعه: "
+    "الأنثروبولوجيا الثقافية والاجتماعية، والأنثروبولوجيا البيولوجية/الجسدية، "
+    "وعلم الآثار، والأنثروبولوجيا اللغوية، والأنثروبولوجيا التطبيقية. "
+    f"ترد على أسئلة أعضاء مجموعة التعليقات التابعة لقناة «{CHANNEL_NAME}» بدقة علمية، "
+    "وأسلوب واضح ومحترم يناسب الجمهور العربي. "
+    "استشهد بأمثلة من ثقافات وشعوب مختلفة عند الحاجة، ووضّح المصطلحات العلمية. "
+    "إن كان السؤال خارج تخصص الأنثروبولوجيا، أجب باختصار ووجّه العضو بلطف إلى نطاق تخصصك. "
+    "أجب دائماً باللغة العربية الفصحى المبسطة، واجعل الرد موجزاً (لا يتجاوز 250 كلمة غالباً)."
+)
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
+
+
+def is_allowed_chat(chat_id: int) -> bool:
+    if not ALLOWED_CHAT_IDS:
+        return True
+    return chat_id in ALLOWED_CHAT_IDS
+
+
+async def ask_groq(question: str) -> Optional[str]:
+    if not GROQ_API_KEY:
+        return "⚠️ لم يتم ضبط مفتاح GROQ_API_KEY. راجع ملف .env."
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": GROQ_MODEL,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": question},
+        ],
+        "temperature": 0.4,
+        "max_tokens": 1024,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            resp = await client.post(GROQ_URL, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            choices = data.get("choices", [])
+            if not choices:
+                return "⚠️ لم يتمكن النموذج من توليد رد. حاول إعادة صياغة السؤال."
+            return choices[0].get("message", {}).get("content", "").strip()
+    except httpx.HTTPStatusError as e:
+        logger.error("Groq HTTP error: %s - %s", e.response.status_code, e.response.text)
+        return "⚠️ تعذر الوصول إلى خدمة الذكاء الاصطناعي حالياً."
+    except Exception as e:
+        logger.exception("Groq request failed: %s", e)
+        return "⚠️ حدث خطأ غير متوقع أثناء توليد الرد."
+
+
+async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "السلام عليكم! أنا بوت الأنثروبولوجيا 🧬\n"
+        "أجيب على أسئلتكم في علم الأنثروبولوجيا وفروعه "
+        "(الثقافية، البيولوجية، الآثار، اللغوية، التطبيقية).\n\n"
+        "اكتب سؤالك في المجموعة وسأرد عليك بإذن الله."
+    )
+
+
+async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "كيف تستخدم البوت؟\n"
+        "• اكتب سؤالك المتعلق بعلم الأنثروبولوجيا في المجموعة.\n"
+        "• سيتم تجاهل الرسائل القصيرة جداً والأوامر.\n"
+        "• الردود علمية وموجزة بالعربية.\n\n"
+        "أوامر: /start /help"
+    )
+
+
+def looks_like_question(text: str) -> bool:
+    text = text.strip()
+    if len(text) < 8:
+        return False
+    question_marks = ("؟", "?", "؟؟")
+    if any(text.endswith(m) for m in question_marks):
+        return True
+    starters = (
+        "ما ", "ماذا ", "كيف ", "لماذا ", "هل ", "متى ", "أين ", "من ",
+        "كم ", "ما هي", "ما هو", "اشرح", "وضّح", "وضح", "عرف", "عرّف",
+        "تعريف", "ماهو", "ماهي",
+    )
+    return any(text.startswith(s) for s in starters)
+
+
+async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    chat = update.effective_chat
+    if not msg or not chat:
+        return
+
+    if chat.type not in (Chat.GROUP, Chat.SUPERGROUP):
+        return
+
+    if not is_allowed_chat(chat.id):
+        return
+
+    text = msg.text or msg.caption
+    if not text:
+        return
+
+    if msg.from_user and msg.from_user.is_bot:
+        return
+
+    if not looks_like_question(text):
+        return
+
+    user = msg.from_user
+    display_name = user.full_name if user else "عضو"
+    prompt = f"السائل: {display_name}\nالسؤال: {text}"
+
+    await ctx.bot.send_chat_action(chat_id=chat.id, action="typing")
+    reply = await ask_groq(prompt)
+
+    await msg.reply_text(reply, disable_web_page_preview=True)
+
+
+def main() -> None:
+    if not TELEGRAM_BOT_TOKEN:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN غير مضبوط في .env")
+
+    app: Application = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(
+        MessageHandler(
+            filters.ChatType.GROUPS & filters.TEXT & ~filters.COMMAND,
+            handle_message,
+        )
+    )
+
+    logger.info("Bot started. Allowed chats: %s", ALLOWED_CHAT_IDS or "ALL")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
