@@ -4,7 +4,9 @@
 الميزات:
 1. الرد على أسئلة الأعضاء في مجموعة التعليقات.
 2. نشر منشور قصير مع صورة توضيحية في القناة كل ساعة.
-3. التعليق تلقائياً على منشورات القناة داخل مجموعة التعليقات التابعة لها.
+3. التعليق تلقائياً على منشورات القناة داخل مجموعة التعليقات.
+
+مصادر الصور: Unsplash (إن وُجد مفتاح) ثم Wikimedia Commons كاحتياط.
 """
 import json
 import logging
@@ -33,8 +35,8 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
-CHANNEL_ID = os.getenv("CHANNEL_ID", "")  # مثال: @Athar_Anthro أو -1001234567890
-DISCUSSION_GROUP_ID = os.getenv("DISCUSSION_GROUP_ID", "")  # معرف مجموعة التعليقات (اختياري)
+CHANNEL_ID = os.getenv("CHANNEL_ID", "")
+DISCUSSION_GROUP_ID = os.getenv("DISCUSSION_GROUP_ID", "")
 POST_INTERVAL_SECONDS = int(os.getenv("POST_INTERVAL_SECONDS", "3600"))
 
 ALLOWED_CHAT_IDS = {
@@ -43,6 +45,10 @@ ALLOWED_CHAT_IDS = {
     if x.strip().strip("-").isdigit()
 }
 CHANNEL_NAME = os.getenv("CHANNEL_NAME", "Athar_Anthro")
+
+# مفتاح Unsplash (اختياري)
+UNSPLASH_ACCESS_KEY = os.getenv("UNSPLASH_ACCESS_KEY", "")
+UNSPLASH_API_URL = "https://api.unsplash.com/search/photos"
 
 # ---------- البرومبتات ----------
 SYSTEM_PROMPT = (
@@ -68,7 +74,6 @@ COMMENT_SYSTEM_PROMPT = (
     "لا تكرر ما ورد في المنشور، ولا تذكر أنك بوت أو ذكاء اصطناعي."
 )
 
-# مواضيع متنوعة للأنثروبولوجيا لتنويع المنشورات
 ANTHROPOLOGY_TOPICS = [
     "الأنثروبولوجيا الثقافية", "الأنثروبولوجيا البيولوجية", "علم الآثار",
     "الأنثروبولوجيا اللغوية", "الأنثروبولوجيا التطبيقية", "تطور الإنسان",
@@ -93,8 +98,7 @@ def is_allowed_chat(chat_id: int) -> bool:
     return chat_id in ALLOWED_CHAT_IDS
 
 
-def resolve_channel_id() -> str | int | None:
-    """يحول معرّف القناة من نص إلى int إن كان رقماً، وإلا يبقيه كما هو (مثل @username)."""
+def resolve_channel_id():
     if not CHANNEL_ID:
         return None
     s = CHANNEL_ID.strip()
@@ -103,35 +107,15 @@ def resolve_channel_id() -> str | int | None:
     return s
 
 
-def resolve_discussion_id() -> str | int | None:
-    if not DISCUSSION_GROUP_ID:
-        return None
-    s = DISCUSSION_GROUP_ID.strip()
-    if s.lstrip("-").isdigit():
-        return int(s)
-    return s
-
-
-async def groq_chat(
-    system: str,
-    user: str,
-    *,
-    temperature: float = 0.4,
-    max_tokens: int = 1024,
-    json_mode: bool = False,
-) -> Optional[str]:
+async def groq_chat(system: str, user: str, *, temperature: float = 0.4,
+                    max_tokens: int = 1024, json_mode: bool = False) -> Optional[str]:
     if not GROQ_API_KEY:
         return None
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json",
-    }
+    headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
     payload = {
         "model": GROQ_MODEL,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
+        "messages": [{"role": "system", "content": system},
+                     {"role": "user", "content": user}],
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
@@ -158,21 +142,38 @@ async def ask_groq(question: str) -> str:
     return out
 
 
+# ---------- جلب الصور ----------
+async def fetch_unsplash_image(query: str) -> Optional[str]:
+    """يبحث عن صورة في Unsplash ويعيد رابطها المباشر."""
+    if not UNSPLASH_ACCESS_KEY or not query:
+        return None
+    headers = {"Authorization": f"Client-ID {UNSPLASH_ACCESS_KEY}"}
+    params = {"query": query, "per_page": 5, "orientation": "landscape"}
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.get(UNSPLASH_API_URL, headers=headers, params=params)
+            r.raise_for_status()
+            data = r.json()
+            results = data.get("results", [])
+            for photo in results:
+                url = photo.get("urls", {}).get("regular") or photo.get("urls", {}).get("full")
+                if url:
+                    return url
+            return None
+    except Exception as e:
+        logger.warning("Unsplash search failed: %s", e)
+        return None
+
+
 async def fetch_wikimedia_image(query: str) -> Optional[str]:
-    """يبحث عن صورة حرة على Wikimedia Commons تطابق الاستعلام ويعيد رابطها."""
+    """احتياطي: يبحث في Wikimedia Commons."""
     if not query:
         return None
     api_url = "https://commons.wikimedia.org/w/api.php"
     params = {
-        "action": "query",
-        "format": "json",
-        "generator": "search",
-        "gsrsearch": query,
-        "gsrnamespace": 6,
-        "gsrlimit": 10,
-        "prop": "imageinfo",
-        "iiprop": "url|mime|size",
-        "iiurlwidth": 1000,
+        "action": "query", "format": "json", "generator": "search",
+        "gsrsearch": query, "gsrnamespace": 6, "gsrlimit": 10,
+        "prop": "imageinfo", "iiprop": "url|mime|size", "iiurlwidth": 1000,
     }
     try:
         async with httpx.AsyncClient(timeout=30) as client:
@@ -180,22 +181,33 @@ async def fetch_wikimedia_image(query: str) -> Optional[str]:
             r.raise_for_status()
             data = r.json()
             pages = data.get("query", {}).get("pages", {})
-            candidates = []
             for page in pages.values():
                 ii = page.get("imageinfo", [])
                 if not ii:
                     continue
                 info = ii[0]
-                mime = info.get("mime", "")
-                if mime not in ("image/jpeg", "image/png", "image/gif"):
+                if info.get("mime", "") not in ("image/jpeg", "image/png", "image/gif"):
                     continue
                 img_url = info.get("thumburl") or info.get("url")
                 if img_url:
-                    candidates.append(img_url)
-            return candidates[0] if candidates else None
+                    return img_url
+            return None
     except Exception as e:
         logger.warning("Wikimedia image search failed: %s", e)
         return None
+
+
+async def fetch_image_url(query: str) -> Optional[str]:
+    """يحاول Unsplash أولاً ثم Wikimedia."""
+    if UNSPLASH_ACCESS_KEY:
+        url = await fetch_unsplash_image(query)
+        if url:
+            logger.info("صورة من Unsplash.")
+            return url
+    url = await fetch_wikimedia_image(query)
+    if url:
+        logger.info("صورة من Wikimedia Commons.")
+    return url
 
 
 async def download_image_bytes(url: str) -> Optional[bytes]:
@@ -209,6 +221,7 @@ async def download_image_bytes(url: str) -> Optional[bytes]:
         return None
 
 
+# ---------- توليد المحتوى ----------
 async def generate_post_content() -> Optional[dict]:
     topic = random.choice(ANTHROPOLOGY_TOPICS)
     user_prompt = (
@@ -217,28 +230,21 @@ async def generate_post_content() -> Optional[dict]:
         "أعِد JSON فقط بالحقول التالية:\n"
         '- "title": عنوان جذاب بالعربية (3-7 كلمات).\n'
         '- "body": نص قصير من 2 إلى 4 أسطر يشرح الفكرة بأسلوب مبسط ومحترم.\n'
-        '- "image_query": كلمات بحث بالإنجليزية مناسبة للبحث عن صورة توضيحية على Wikimedia Commons '
+        '- "image_query": كلمات بحث بالإنجليزية مناسبة للبحث عن صورة توضيحية '
         "(مثال: ancient egyptian pottery, mayan ruins, human evolution skull).\n"
         "تجنب التكرار وكن دقيقاً علمياً."
     )
-    raw = await groq_chat(
-        POST_SYSTEM_PROMPT,
-        user_prompt,
-        temperature=0.85,
-        max_tokens=700,
-        json_mode=True,
-    )
+    raw = await groq_chat(POST_SYSTEM_PROMPT, user_prompt,
+                          temperature=0.85, max_tokens=700, json_mode=True)
     if not raw:
         return None
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
-        # محاولة استخراج JSON من النص
-        start = raw.find("{")
-        end = raw.rfind("}")
+        start, end = raw.find("{"), raw.rfind("}")
         if start != -1 and end != -1:
             try:
-                data = json.loads(raw[start : end + 1])
+                data = json.loads(raw[start:end+1])
             except json.JSONDecodeError:
                 return None
         else:
@@ -254,44 +260,47 @@ async def generate_comment(post_text: str) -> Optional[str]:
         f"\"\"\"\n{post_text}\n\"\"\"\n\n"
         "اكتب التعليق مباشرة بالعربية، جملة أو جملتين، دون مقدمات."
     )
-    out = await groq_chat(
-        COMMENT_SYSTEM_PROMPT,
-        user_prompt,
-        temperature=0.7,
-        max_tokens=200,
-    )
-    return out
+    return await groq_chat(COMMENT_SYSTEM_PROMPT, user_prompt,
+                            temperature=0.7, max_tokens=200)
 
 
 # ---------- النشر في القناة ----------
-async def post_to_channel(bot) -> None:
+async def post_to_channel(bot, force: bool = False) -> dict:
+    """ينشر منشوراً في القناة. يعيد dict بحالة العملية."""
     channel = resolve_channel_id()
     if channel is None:
-        logger.warning("CHANNEL_ID غير مضبوط، تخطي النشر.")
-        return
+        msg = "CHANNEL_ID غير مضبوط في متغيرات البيئة."
+        logger.warning(msg)
+        return {"ok": False, "error": msg}
+
     content = await generate_post_content()
     if not content:
-        logger.warning("تعذر توليد محتوى المنشور.")
-        return
+        msg = "تعذر توليد محتوى المنشور من Groq."
+        logger.warning(msg)
+        return {"ok": False, "error": msg}
+
     title = content["title"].strip()
     body = content["body"].strip()
     image_query = content.get("image_query", "").strip()
     caption = f"📌 {title}\n\n{body}\n\n#{CHANNEL_NAME}"
 
     image_bytes = None
+    image_source = "بدون صورة"
     if image_query:
-        img_url = await fetch_wikimedia_image(image_query)
+        img_url = await fetch_image_url(image_query)
         if img_url:
             image_bytes = await download_image_bytes(img_url)
-
+            image_source = "Unsplash" if "unsplash" in img_url else "Wikimedia"
     try:
         if image_bytes:
             await bot.send_photo(chat_id=channel, photo=image_bytes, caption=caption)
         else:
             await bot.send_message(chat_id=channel, text=caption)
-        logger.info("تم النشر في القناة: %s", title)
+        logger.info("تم النشر في القناة: %s | الصورة: %s", title, image_source)
+        return {"ok": True, "title": title, "image_source": image_source}
     except Exception as e:
         logger.exception("فشل النشر في القناة: %s", e)
+        return {"ok": False, "error": str(e)}
 
 
 async def scheduled_post_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -314,23 +323,59 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
         "• اكتب سؤالك المتعلق بعلم الأنثروبولوجيا في المجموعة.\n"
         "• سيتم تجاهل الرسائل القصيرة جداً والأوامر.\n"
         "• الردود علمية وموجزة بالعربية.\n\n"
-        "أوامر: /start /help /post_now"
+        "أوامر: /start /help /post_now /test_post"
     )
 
 
 async def cmd_post_now(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """ينشر منشوراً فوراً في القناة (للاختبار)."""
-    user = update.effective_user
-    if user and user.id not in {admin_id for admin_id in []}:
-        # السماح لأي مشرف في الدردشة بإصدار الأمر؛ يمكن تقييده لاحقاً
-        pass
+    """ينشر منشوراً فوراً في القناة ويعيد نتيجة واضحة."""
     await update.message.reply_text("⏳ جارٍ توليد منشور ونشره في القناة...")
-    await post_to_channel(ctx.bot)
+    result = await post_to_channel(ctx.bot, force=True)
+    if result.get("ok"):
+        await update.message.reply_text(
+            f"✅ تم النشر بنجاح!\n"
+            f"• العنوان: {result['title']}\n"
+            f"• مصدر الصورة: {result['image_source']}"
+        )
+    else:
+        await update.message.reply_text(f"❌ فشل النشر: {result.get('error')}")
+
+
+async def cmd_test_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """يولّد محتوى منشور ويرسله لك في الخاص/المجموعة دون نشره في القناة."""
+    await update.message.reply_text("⏳ جارٍ توليد محتوى تجريبي (لن يُنشر في القناة)...")
+    content = await generate_post_content()
+    if not content:
+        await update.message.reply_text("❌ تعذر توليد المحتوى.")
+        return
+    title = content["title"].strip()
+    body = content["body"].strip()
+    image_query = content.get("image_query", "").strip()
+    preview = (
+        f"🧪 محتوى تجريبي (لن يُنشر):\n\n"
+        f"📌 {title}\n\n{body}\n\n"
+        f"🔍 استعلام الصورة: {image_query or '—'}"
+    )
+    await update.message.reply_text(preview)
+    # جرب جلب الصورة وأرسلها كمعاينة
+    if image_query:
+        img_url = await fetch_image_url(image_query)
+        if img_url:
+            img_bytes = await download_image_bytes(img_url)
+            if img_bytes:
+                source = "Unsplash" if "unsplash" in img_url else "Wikimedia"
+                await update.message.reply_photo(
+                    photo=img_bytes,
+                    caption=f"🖼️ مصدر الصورة: {source}"
+                )
+            else:
+                await update.message.reply_text("⚠️ تعذر تحميل الصورة.")
+        else:
+            await update.message.reply_text("⚠️ لم يُعثر على صورة مطابقة.")
 
 
 # ---------- التعليق على منشورات القناة ----------
 async def handle_channel_post_in_discussion(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """يرد على منشورات القناة المُعاد توجيهها إلى مجموعة التعليقات بتعليق تعليمي."""
     msg = update.effective_message
     chat = update.effective_chat
     if not msg or not chat:
@@ -339,22 +384,15 @@ async def handle_channel_post_in_discussion(update: Update, ctx: ContextTypes.DE
         return
     if not is_allowed_chat(chat.id):
         return
-
-    # منشور القناة يظهر في مجموعة التعليقات برسالة sender_chat من نوع channel
     sender_chat = msg.sender_chat
     if not sender_chat or sender_chat.type != ChatType.CHANNEL:
         return
-
-    # التحقق أن المرسل هو القناة المربوطة (إن حُدد معرفها)
     channel = resolve_channel_id()
     if channel is not None and sender_chat.id != channel:
-        # قد تظهر منشورات قنوات أخرى في المجموعة؛ نتجاهلها
         return
-
     text = msg.text or msg.caption
     if not text:
         return
-
     await ctx.bot.send_chat_action(chat_id=chat.id, action="typing")
     comment = await generate_comment(text)
     if not comment:
@@ -390,7 +428,6 @@ async def handle_member_question(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
         return
     if not is_allowed_chat(chat.id):
         return
-    # تجاهل منشورات القناة المُعاد توجيهها (يعالجها handler التعليق)
     sender_chat = msg.sender_chat
     if sender_chat and sender_chat.type == ChatType.CHANNEL:
         return
@@ -419,25 +456,19 @@ def main() -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("post_now", cmd_post_now))
+    app.add_handler(CommandHandler("test_post", cmd_test_post))
 
-    # التعليق على منشورات القناة داخل مجموعة التعليقات
     app.add_handler(
-        MessageHandler(
-            filters.ChatType.GROUPS & (~filters.COMMAND),
-            handle_channel_post_in_discussion,
-        ),
+        MessageHandler(filters.ChatType.GROUPS & (~filters.COMMAND),
+                       handle_channel_post_in_discussion),
         group=0,
     )
-    # الرد على أسئلة الأعضاء في المجموعة
     app.add_handler(
-        MessageHandler(
-            filters.ChatType.GROUPS & filters.TEXT & (~filters.COMMAND),
-            handle_member_question,
-        ),
+        MessageHandler(filters.ChatType.GROUPS & filters.TEXT & (~filters.COMMAND),
+                       handle_member_question),
         group=1,
     )
 
-    # جدولة النشر كل ساعة في القناة
     if resolve_channel_id() is not None:
         if app.job_queue is not None:
             app.job_queue.run_repeating(
@@ -453,6 +484,7 @@ def main() -> None:
         logger.warning("CHANNEL_ID غير مضبوط، لن يُجدول النشر التلقائي.")
 
     logger.info("Bot started. Allowed chats: %s", ALLOWED_CHAT_IDS or "ALL")
+    logger.info("Unsplash enabled: %s", bool(UNSPLASH_ACCESS_KEY))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
