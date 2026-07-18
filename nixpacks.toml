@@ -5,4 +5,4 @@ nixPkgs = ["python311"]
 cmds = ["pip install -r bot/requirements.txt"]
 
 [start]
-cmd = "python bot/bot.py"
+cmd = "python bot.py"
