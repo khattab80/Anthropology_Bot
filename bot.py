@@ -1,12 +1,14 @@
 """
 بوت تيليجرام للأنثروبولوجيا - Groq (Llama) + Unsplash/Wikimedia.
 """
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
 import os
 import random
-from typing import Optional
+from typing import Optional, Tuple
 
 import httpx
 from dotenv import load_dotenv
@@ -28,7 +30,7 @@ load_dotenv()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
-GROQ_MODEL_FAST = "llama-3.1-8b-instant"   # نموذج أصغر للتعليقات السريعة
+GROQ_MODEL_FAST = "llama-3.1-8b-instant"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
@@ -104,13 +106,7 @@ def is_allowed_chat(chat_id: int) -> bool:
     return chat_id in ALLOWED_CHAT_IDS
 
 
-def resolve_channel_id():
-    """
-    يحوّل CHANNEL_ID إلى الصيغة الصحيحة لـ Telegram Bot API.
-    - @username  → يُرجع كما هو
-    - رقم موجب  → يضيف بادئة -100
-    - رقم سالب  → يُرجع كما هو
-    """
+def resolve_channel_id() -> Optional[object]:
     if not CHANNEL_ID:
         return None
     s = CHANNEL_ID.strip()
@@ -128,7 +124,6 @@ def resolve_channel_id():
 async def groq_chat(
     system: str,
     user: str,
-    *,
     temperature: float = 0.4,
     max_tokens: int = 1024,
     json_mode: bool = False,
@@ -142,7 +137,7 @@ async def groq_chat(
         "Authorization": f"Bearer {GROQ_API_KEY}",
         "Content-Type": "application/json",
     }
-    payload: dict = {
+    payload = {
         "model": used_model,
         "messages": [
             {"role": "system", "content": system},
@@ -162,7 +157,6 @@ async def groq_chat(
                     data = resp.json()
                     err_msg = data.get("error", {}).get("message", "")
                     logger.warning("Groq 429 (attempt %d): %s", attempt + 1, err_msg[:150])
-                    # إذا كان النموذج الكبير بلغ حده اليومي، جرب الأصغر
                     if used_model != GROQ_MODEL_FAST and "tokens per day" in err_msg:
                         logger.info("التبديل إلى النموذج الأصغر: %s", GROQ_MODEL_FAST)
                         payload["model"] = GROQ_MODEL_FAST
@@ -186,7 +180,7 @@ async def groq_chat(
     return None
 
 
-async def ask_groq(question: str, *, private: bool = False) -> str:
+async def ask_groq(question: str, private: bool = False) -> str:
     system = PRIVATE_SYSTEM_PROMPT if private else SYSTEM_PROMPT
     out = await groq_chat(system, question, temperature=0.4, max_tokens=800)
     return out or "عذراً، الخدمة مشغولة حالياً. حاول بعد قليل."
@@ -364,7 +358,7 @@ async def scheduled_post_job(ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # ---------- الأوامر ----------
-async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     chat_type = update.effective_chat.type if update.effective_chat else "unknown"
     if chat_type == ChatType.PRIVATE:
         text = (
@@ -382,19 +376,19 @@ async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(text)
 
 
-async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "يمكنك:\n"
         "- إرسال أي سؤال مباشرة وسأرد\n"
-        "- /debug — تشخيص إعدادات البوت (للمشرف)\n"
+        "- /debug — تشخيص إعدادات البوت\n"
         "- /test_post — معاينة منشور\n"
         "- /post_now — نشر فوري في القناة"
     )
 
 
 async def cmd_debug(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    def s(val: str) -> str:
-        return "✅ مضبوط" if val else "❌ فارغ"
+    def s(val):
+        return "مضبوط" if val else "فارغ"
 
     channel = resolve_channel_id()
     report = (
@@ -403,24 +397,24 @@ async def cmd_debug(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"GROQ_API_KEY: {s(GROQ_API_KEY)}\n"
         f"GROQ_MODEL: {GROQ_MODEL}\n"
         f"GROQ_MODEL_FAST: {GROQ_MODEL_FAST}\n"
-        f"CHANNEL_ID (خام): {CHANNEL_ID or '❌ فارغ'}\n"
+        f"CHANNEL_ID (خام): {CHANNEL_ID or 'فارغ'}\n"
         f"CHANNEL_ID (بعد التحويل): {channel}\n"
-        f"DISCUSSION_GROUP_ID: {DISCUSSION_GROUP_ID or '❌ فارغ'}\n"
+        f"DISCUSSION_GROUP_ID: {DISCUSSION_GROUP_ID or 'فارغ'}\n"
         f"UNSPLASH_ACCESS_KEY: {s(UNSPLASH_ACCESS_KEY)}\n"
         f"POST_INTERVAL_SECONDS: {POST_INTERVAL_SECONDS}\n"
         f"ALLOWED_CHAT_IDS: {ALLOWED_CHAT_IDS or 'الكل مسموح'}\n\n"
-        "جارٍ اختبار Groq (النموذج الكبير)..."
+        "جارٍ اختبار Groq..."
     )
     await update.message.reply_text(report)
     test = await groq_chat("أنت مساعد.", "قل: نجاح", max_tokens=10, model=GROQ_MODEL)
     if test:
-        await update.message.reply_text(f"✅ {GROQ_MODEL} يعمل")
+        await update.message.reply_text(f"✅ {GROQ_MODEL} يعمل — رد: {test}")
     else:
         test_fast = await groq_chat("أنت مساعد.", "قل: نجاح", max_tokens=10, model=GROQ_MODEL_FAST)
         if test_fast:
             await update.message.reply_text(
-                f"⚠️ {GROQ_MODEL} فشل (ربما استنفذ الحصة اليومية)\n"
-                f"✅ {GROQ_MODEL_FAST} يعمل — سيُستخدم احتياطياً."
+                f"⚠️ {GROQ_MODEL} فشل (استنفد الحصة اليومية)\n"
+                f"✅ {GROQ_MODEL_FAST} يعمل احتياطياً."
             )
         else:
             await update.message.reply_text("❌ كلا النموذجين فشلا! تحقق من GROQ_API_KEY.")
@@ -448,7 +442,7 @@ async def cmd_test_post(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     body = content["body"].strip()
     image_query = content.get("image_query", "").strip()
     await update.message.reply_text(
-        f"🧪 معاينة:\n\n📌 {title}\n\n{body}\n\n🔍 {image_query or '—'}"
+        f"معاينة:\n\n📌 {title}\n\n{body}\n\nالصورة: {image_query or 'لا يوجد'}"
     )
     if image_query:
         img_url = await fetch_image_url(image_query)
@@ -484,7 +478,6 @@ async def handle_channel_post_in_discussion(update: Update, ctx: ContextTypes.DE
         return
     if not is_allowed_chat(chat.id):
         return
-    # تحقق أن المرسل هو القناة نفسها
     sender_chat = msg.sender_chat
     if not sender_chat or sender_chat.type != ChatType.CHANNEL:
         return
@@ -511,15 +504,10 @@ async def handle_channel_post_in_discussion(update: Update, ctx: ContextTypes.DE
 
 
 # ---------- التفاعل مع أعضاء المجموعة ----------
-def message_needs_reply(text: str) -> tuple[bool, str]:
-    """
-    يُحدد إذا كانت الرسالة تستحق رداً ويُعيد نوعها.
-    Returns (should_reply, reply_type: 'question' | 'engage')
-    """
+def message_needs_reply(text: str) -> Tuple[bool, str]:
     text = text.strip()
     if len(text) < 6:
         return False, ""
-    # أسئلة مباشرة
     if any(text.endswith(m) for m in ("؟", "?")):
         return True, "question"
     starters_q = (
@@ -528,7 +516,6 @@ def message_needs_reply(text: str) -> tuple[bool, str]:
     )
     if any(text.startswith(s) for s in starters_q):
         return True, "question"
-    # تعليقات تستحق تفاعلاً (رأي/ملاحظة/مشاركة)
     engage_words = (
         "أعتقد", "أظن", "برأيي", "رأيي", "جميل", "رائع", "مثير",
         "لم أكن أعرف", "لم أعرف", "مدهش", "مفيد", "شكراً", "شكرا",
@@ -542,4 +529,21 @@ def message_needs_reply(text: str) -> tuple[bool, str]:
 async def handle_group_member_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
     chat = update.effective_chat
-    if not msg or no
+    if not msg or not chat:
+        return
+    if chat.type not in (Chat.GROUP, Chat.SUPERGROUP):
+        return
+    if not is_allowed_chat(chat.id):
+        return
+    if msg.sender_chat and msg.sender_chat.type == ChatType.CHANNEL:
+        return
+    if msg.from_user and msg.from_user.is_bot:
+        return
+    text = msg.text or msg.caption
+    if not text or text.startswith("/"):
+        return
+
+    user = msg.from_user
+    username = user.first_name if user else "عضو"
+
+    should_reply, reply_type = message_needs_reply
